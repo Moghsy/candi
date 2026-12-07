@@ -1,0 +1,12 @@
+{
+  "name": "candi",
+  "description": "Flashcards and study notes for Anki/tanki.",
+  "owner": { "name": "Moghsy" },
+  "plugins": [
+    {
+      "name": "candi",
+      "source": "./",
+      "description": "Write strict, explanatory Anki flashcards and study notes, and save the cards straight into Anki/tanki."
+    }
+  ]
+}
