@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """candi: validate flashcards and save them to Anki (tanki), served over stdio MCP.
 
-Standard library only. Saving uses AnkiConnect when it answers (Anki desktop with the
-add-on, `tanki serve`, or tanki's TUI with [connect] in_tui = true); otherwise it runs
-`tanki import`, which needs the collection to be closed.
+Standard library only. Every change goes through the AnkiConnect API: the one already
+answering (Anki desktop with the add-on, `tanki serve`, or tanki's TUI with
+[connect] in_tui = true), or else a private `tanki serve` started for the call, which
+needs the collection to be closed.
+
+A local ledger (SQLite) remembers which Anki note each card became, so saving the same
+cards again updates them in place, and every save is a batch that undo_import reverts.
 
 Environment (all optional):
   CANDI_ANKICONNECT_URL   default http://127.0.0.1:8765
@@ -13,8 +17,11 @@ Environment (all optional):
   CANDI_ANKI_BASE         Anki base folder (else ANKI_BASE, XDG_DATA_HOME/Anki2, ~/.local/share/Anki2)
   CANDI_PROFILE           Anki profile name (else tanki's last profile, else the only one)
   CANDI_TANKI_CONFIG      tanki config (else XDG_CONFIG_HOME/tanki/config.toml)
-  CANDI_NOTETYPE          default Basic; CANDI_FRONT_FIELD / CANDI_BACK_FIELD default Front / Back
-  CANDI_RECORDS_DIR       where saved batches are kept, default ~/.local/share/candi/records
+  CANDI_NOTETYPE          default Candi (created on first save: Front, Back, Source + styling).
+                          For another note type, CANDI_FRONT_FIELD / CANDI_BACK_FIELD /
+                          CANDI_SOURCE_FIELD name its fields (default Front / Back / Source)
+  CANDI_DB                the ledger, default ~/.local/share/candi/candi.db
+  CANDI_RECORDS_DIR       where inline cards are appended as .txt, default ~/.local/share/candi/records
   CANDI_TERMINAL_CMD      launcher template for open_tanki, e.g. "foot -e {cmd}"
 """
 
@@ -24,15 +31,15 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 from datetime import datetime
 
 SERVER_NAME = "candi"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(::[a-z0-9][a-z0-9_-]*)*$")
@@ -51,6 +58,27 @@ KNOWN_HTML = {
 }
 BALANCED = ["ol", "ul", "li", "pre", "code", "table", "tr", "td", "th", "b", "i", "strong", "em", "div"]
 LONG_BACK_CHARS = 1200
+ANCHOR_RE = re.compile(r"<a\b", re.I)
+
+CANDI_MODEL = "Candi"
+CANDI_CSS = """\
+.card { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px;
+  line-height: 1.5; text-align: left; color: #1d1d1f; background: #fdfdfd;
+  max-width: 46em; margin: 0 auto; padding: 0 .6em; }
+.card.nightMode, .night_mode .card { color: #e4e4e4; background: #1e1f22; }
+code, pre { font-family: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, monospace; font-size: .9em; }
+code { background: rgba(127,127,127,.16); padding: .05em .3em; border-radius: 4px; }
+pre { background: rgba(127,127,127,.12); padding: .6em .8em; border-radius: 6px; overflow-x: auto; }
+pre code { background: none; padding: 0; }
+ol, ul { padding-left: 1.4em; } li { margin: .2em 0; }
+table { border-collapse: collapse; } td, th { border: 1px solid rgba(127,127,127,.4); padding: .2em .5em; }
+img { max-width: 100%; height: auto; }
+hr#answer { border: none; border-top: 1px solid rgba(127,127,127,.4); margin: .8em 0; }
+.source { margin-top: 1.4em; font-size: .72em; opacity: .65; }
+"""
+CANDI_FRONT = "{{Front}}"
+CANDI_BACK = ('{{FrontSide}}\n<hr id=answer>\n{{Back}}\n'
+              '{{#Source}}<div class="source">{{Source}}</div>{{/Source}}')
 
 
 class ToolError(Exception):
@@ -126,8 +154,21 @@ def tanki_global_args():
 
 
 def notetype():
-    return (env("CANDI_NOTETYPE", "Basic"), env("CANDI_FRONT_FIELD", "Front"),
-            env("CANDI_BACK_FIELD", "Back"))
+    """(model, front field, back field, source field)."""
+    name = env("CANDI_NOTETYPE", CANDI_MODEL)
+    if name == CANDI_MODEL:
+        return name, "Front", "Back", "Source"
+    return (name, env("CANDI_FRONT_FIELD", "Front"), env("CANDI_BACK_FIELD", "Back"),
+            env("CANDI_SOURCE_FIELD", "Source"))
+
+
+def db_path():
+    return os.path.expanduser(env("CANDI_DB", "~/.local/share/candi/candi.db"))
+
+
+def profile_key():
+    """Which collection the ledger rows belong to (note ids are per collection)."""
+    return f"{os.path.abspath(anki_base())}|{anki_profile() or '-'}"
 
 
 def slug(text):
@@ -139,7 +180,7 @@ def slug(text):
 
 
 def parse_file(path):
-    """Read a Front<TAB>Back<TAB>Tags file. Returns (cards, errors)."""
+    """Read a Front<TAB>Back<TAB>Tags[<TAB>Source] file. Returns (cards, errors)."""
     path = os.path.expanduser(path)
     try:
         with open(path, encoding="utf-8") as fh:
@@ -151,11 +192,14 @@ def parse_file(path):
         if not line.strip() or line.startswith("#"):
             continue  # blank lines and Anki header lines (#separator:tab, ...)
         fields = line.split("\t")
-        if len(fields) != 3:
+        if len(fields) not in (3, 4):
             errors.append({"card": f"line {number}", "error":
-                           f"needs exactly 2 tabs (3 fields: front, back, tags); found {len(fields) - 1}"})
+                           "needs 2 tabs (front, back, tags) or 3 (plus source); "
+                           f"found {len(fields) - 1}"})
             continue
-        cards.append({"front": fields[0], "back": fields[1], "tags": fields[2], "where": f"line {number}"})
+        cards.append({"front": fields[0], "back": fields[1], "tags": fields[2],
+                      "source": fields[3] if len(fields) == 4 else "", "id": "",
+                      "where": f"line {number}"})
     return cards, errors
 
 
@@ -168,7 +212,8 @@ def normalise(raw_cards):
         if isinstance(tags, list):
             tags = " ".join(str(t) for t in tags)
         cards.append({"front": str(card.get("front", "")), "back": str(card.get("back", "")),
-                      "tags": str(tags), "where": f"card {i}"})
+                      "tags": str(tags), "source": str(card.get("source") or ""),
+                      "id": str(card.get("id") or ""), "where": f"card {i}"})
     return cards
 
 
@@ -181,7 +226,7 @@ def check_cards(cards, extra_tags="", media_files=()):
     errors, warnings = [], []
     supplied = {os.path.basename(p) for p in media_files}
     mdir = media_dir()
-    seen_fronts = {}
+    seen_fronts, seen_ids = {}, {}
 
     def err(card, msg):
         errors.append({"card": card["where"], "front": card["front"][:60], "error": msg})
@@ -198,6 +243,17 @@ def check_cards(cards, extra_tags="", media_files=()):
                 err(card, f"{name} contains a tab; tabs are only separators")
             if "\n" in value or "\r" in value:
                 err(card, f"{name} contains a line break; keep one physical line and use <br>")
+        for name in ("source", "id"):
+            value = card.get(name, "")
+            if "\t" in value or "\n" in value or "\r" in value:
+                err(card, f"{name} must be one line without tabs")
+        source = card.get("source", "")
+        if WIKILINK_RE.search(source) or MD_LINK_RE.search(source) or ANCHOR_RE.search(source):
+            err(card, "source must be a plain-text citation (title, section, page), not a link")
+        if card.get("id"):
+            if card["id"] in seen_ids:
+                err(card, f"duplicate id {card['id']!r} (same as {seen_ids[card['id']]})")
+            seen_ids.setdefault(card["id"], card["where"])
         tags = (card["tags"] + " " + extra_tags).split()
         bad = [t for t in tags if not TAG_RE.match(t)]
         if bad:
@@ -243,22 +299,122 @@ def check_cards(cards, extra_tags="", media_files=()):
     return errors, warnings
 
 
+def card_tags(card, extra_tags=""):
+    return list(dict.fromkeys((card["tags"] + " " + extra_tags).split()))
+
+
 def card_line(card, extra_tags=""):
-    tags = " ".join(dict.fromkeys((card["tags"] + " " + extra_tags).split()))
-    return f"{card['front']}\t{card['back']}\t{tags}"
+    line = f"{card['front']}\t{card['back']}\t{' '.join(card_tags(card, extra_tags))}"
+    return line + (f"\t{card['source']}" if card.get("source") else "")
 
 
-# --------------------------------------------------------------------------- backends
+def card_ident(card):
+    """What identifies a card across saves: its id, else its front's visible text."""
+    if card.get("id"):
+        return "id:" + card["id"]
+    return "front:" + " ".join(visible_text(card["front"]).lower().split())
 
 
-class AnkiConnect:
+# --------------------------------------------------------------------------- ledger
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS notes (
+    profile    TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    note_id    INTEGER NOT NULL,
+    deck       TEXT NOT NULL,
+    front      TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile, key)
+);
+CREATE INDEX IF NOT EXISTS notes_scope ON notes (profile, scope);
+CREATE TABLE IF NOT EXISTS batches (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile    TEXT NOT NULL,
+    deck       TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    undone_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS batch_notes (
+    batch_id INTEGER NOT NULL REFERENCES batches (id),
+    note_id  INTEGER NOT NULL,
+    key      TEXT NOT NULL,
+    action   TEXT NOT NULL CHECK (action IN ('added', 'updated', 'deleted')),
+    before   TEXT
+);
+CREATE INDEX IF NOT EXISTS batch_notes_note ON batch_notes (note_id);
+"""
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def ledger():
+    path = db_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    return db
+
+
+def scope_of(args, deck):
+    """Cards from one file form one scope; inline cards are scoped by their deck."""
+    if args.get("file"):
+        return "file:" + os.path.abspath(os.path.expanduser(args["file"]))
+    return "deck:" + deck
+
+
+class Batch:
+    """Collects what one save did, so undo_import can reverse it."""
+
+    def __init__(self, db, deck, scope):
+        self.db, self.deck, self.scope, self.id = db, deck, scope, None
+
+    def log(self, note_id, key, action, before=None):
+        if self.id is None:
+            self.id = self.db.execute(
+                "INSERT INTO batches (profile, deck, scope, created_at) VALUES (?, ?, ?, ?)",
+                (profile_key(), self.deck, self.scope, now())).lastrowid
+        self.db.execute("INSERT INTO batch_notes (batch_id, note_id, key, action, before) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (self.id, note_id, key, action, json.dumps(before) if before else None))
+
+
+def remember(db, key, scope, note_id, deck, front):
+    db.execute("INSERT OR REPLACE INTO notes (profile, key, scope, note_id, deck, front, updated_at) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?)",
+               (profile_key(), key, scope, note_id, deck, visible_text(front)[:200], now()))
+
+
+def forget(db, key):
+    db.execute("DELETE FROM notes WHERE profile = ? AND key = ?", (profile_key(), key))
+
+
+# --------------------------------------------------------------------------- Anki access
+
+
+class Anki:
+    """An AnkiConnect session. Uses the API already answering, else starts a private
+    `tanki serve` for the duration of the `with` block (that needs the collection closed)."""
+
+    LOCKED = {20: "the collection is open in Anki desktop or tanki",
+              25: "collection.anki2-wal exists: Anki desktop is running or crashed"}
+
     def __init__(self):
         self.url = env("CANDI_ANKICONNECT_URL", "http://127.0.0.1:8765")
         self.key = env("CANDI_ANKICONNECT_KEY")
+        self.tanki = env("CANDI_TANKI", "tanki")
+        self.proc = None
+        self.via = None
 
-    def call(self, action, timeout=10, **params):
+    def call(self, action, timeout=30, **params):
         body = {"action": action, "version": 6, "params": params}
-        if self.key:
+        if self.key and not self.proc:
             body["key"] = self.key
         req = urllib.request.Request(self.url, json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
@@ -274,84 +430,92 @@ class AnkiConnect:
         except (OSError, urllib.error.URLError, ValueError, ToolError):
             return False
 
-    def save(self, deck, cards, extra_tags, media_files):
-        model, front, back = notetype()
-        for path in media_files:
-            self.call("storeMediaFile", filename=os.path.basename(path), path=os.path.abspath(path))
-        self.call("createDeck", deck=deck)
-        notes = [{"deckName": deck, "modelName": model,
-                  "fields": {front: c["front"], back: c["back"]},
-                  "tags": list(dict.fromkeys((c["tags"] + " " + extra_tags).split())),
-                  "options": {"allowDuplicate": False}} for c in cards]
-        checks = self.call("canAddNotesWithErrorDetail", notes=notes)
-        addable = [n for n, ok in zip(notes, checks) if ok.get("canAdd")]
-        skipped = [{"front": n["fields"][front][:60], "reason": ok.get("error", "cannot add")}
-                   for n, ok in zip(notes, checks) if not ok.get("canAdd")]
-        ids = self.call("addNotes", notes=addable) if addable else []
-        added = sum(1 for i in ids if i)
-        return {"backend": "ankiconnect", "added": added,
-                "skipped": skipped + [{"front": n["fields"][front][:60], "reason": "rejected"}
-                                      for n, i in zip(addable, ids) if not i]}
+    def tanki_found(self):
+        return shutil.which(self.tanki) is not None
 
+    def __enter__(self):
+        choice = env("CANDI_BACKEND", "auto")
+        if choice != "tanki" and self.reachable():
+            self.via = "ankiconnect"
+            return self
+        if choice == "ankiconnect":
+            raise ToolError(f"AnkiConnect is not answering at {self.url}")
+        if not self.tanki_found():
+            raise ToolError("no way to reach Anki: start tanki (or Anki desktop with AnkiConnect), "
+                            f"or install tanki (binary {self.tanki!r} not found)")
+        self.start_serve()
+        self.via = "tanki serve"
+        return self
 
-class TankiCLI:
-    LOCKED = {20: "the collection is open in Anki desktop or tanki",
-              25: "collection.anki2-wal exists: Anki desktop is running or crashed"}
-
-    def __init__(self):
-        self.binary = env("CANDI_TANKI", "tanki")
-
-    def available(self):
-        return shutil.which(self.binary) is not None
-
-    def run(self, *args):
-        return subprocess.run([self.binary, *tanki_global_args(), *args],
-                              capture_output=True, text=True, timeout=120)
-
-    def save(self, deck, cards, extra_tags, media_files):
-        mdir = media_dir()
-        if media_files:
-            if not mdir:
-                raise ToolError("cannot find the Anki profile's media folder; set CANDI_PROFILE")
-            os.makedirs(mdir, exist_ok=True)
-            for path in media_files:
-                target = os.path.join(mdir, os.path.basename(path))
-                if os.path.exists(target) and not same_file_content(path, target):
-                    raise ToolError(f"a different file named {os.path.basename(path)!r} is already in "
-                                    "Anki's media folder; rename the image")
-                shutil.copyfile(path, target)
-        model, front, back = notetype()
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-            fh.write("#separator:tab\n#html:true\n")
-            fh.write("\n".join(card_line(c, extra_tags) for c in cards) + "\n")
-            tmp = fh.name
+    def start_serve(self):
+        self.proc = subprocess.Popen(
+            [self.tanki, *tanki_global_args(), "--json", "serve", "--bind", "127.0.0.1:0"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first = self.proc.stdout.readline()  # {"address": ...} once listening; empty if it exited
         try:
-            proc = self.run("--json", "import", tmp, "--deck", deck, "--notetype", model,
-                            "--map", f"{front}=1,{back}=2", "--tags-column", "3", "--dupes", "keep")
-        finally:
-            os.unlink(tmp)
-        if proc.returncode in self.LOCKED:
-            raise ToolError(
-                f"tanki cannot import: {self.LOCKED[proc.returncode]}, and AnkiConnect is not answering. "
-                "Close Anki/tanki and retry, or let tanki serve while its TUI runs: set "
-                "[connect] in_tui = true in tanki's config.toml")
-        if proc.returncode != 0:
-            raise ToolError(f"tanki import failed (exit {proc.returncode}): "
-                            f"{(proc.stderr or proc.stdout).strip()[:500]}")
-        log = json.loads(proc.stdout).get("log", {})
-        reasons = {"first_field_match": "duplicate: a note with this front already exists",
-                   "duplicate": "duplicate of an existing note",
-                   "conflicting": "conflicts with an existing note",
-                   "missing_notetype": "note type missing", "missing_deck": "deck missing",
-                   "empty_first_field": "empty front"}
-        skipped = []
-        for key, rows in (log.get("entries") or {}).items():
-            if key in ("new", "updated") or not isinstance(rows, list):
-                continue
-            for row in rows:
-                front = row[0] if isinstance(row, list) and row else str(row)
-                skipped.append({"front": visible_text(str(front))[:60], "reason": reasons.get(key, key)})
-        return {"backend": "tanki", "added": log.get("new", 0), "skipped": skipped}
+            address = json.loads(first)["address"]
+        except (ValueError, KeyError, TypeError):
+            code = self.proc.wait(timeout=10)
+            err = self.proc.stderr.read().strip()
+            self.close_pipes()
+            self.proc = None
+            if code in self.LOCKED:
+                raise ToolError(
+                    f"cannot reach Anki: {self.LOCKED[code]}, and no AnkiConnect API is answering. "
+                    "Close Anki/tanki and retry, or let tanki serve while its TUI runs: set "
+                    "[connect] in_tui = true in tanki's config.toml")
+            raise ToolError(f"tanki serve failed (exit {code}): {err[:400]}")
+        self.url = f"http://{address}"
+
+    def __exit__(self, *exc):
+        if self.proc:
+            self.proc.terminate()  # tanki closes the collection cleanly on SIGTERM
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.close_pipes()
+            self.proc = None
+        return False
+
+    def close_pipes(self):
+        for pipe in (self.proc.stdout, self.proc.stderr):
+            if pipe:
+                pipe.close()
+
+    # -- helpers over the API
+
+    def ensure_model(self):
+        model, front, back, source = notetype()
+        if model not in self.call("modelNames"):
+            if model != CANDI_MODEL:
+                raise ToolError(f"note type {model!r} does not exist in Anki")
+            self.call("createModel", modelName=CANDI_MODEL, inOrderFields=["Front", "Back", "Source"],
+                      css=CANDI_CSS, isCloze=False,
+                      cardTemplates=[{"Name": "Card 1", "Front": CANDI_FRONT, "Back": CANDI_BACK}])
+        names = self.call("modelFieldNames", modelName=model)
+        missing = [f for f in (front, back) if f not in names]
+        if missing:
+            raise ToolError(f"note type {model!r} has no field(s) {missing}; set CANDI_FRONT_FIELD/"
+                            "CANDI_BACK_FIELD")
+        return model, front, back, source if source in names else None
+
+    def notes_info(self, ids):
+        if not ids:
+            return {}
+        infos = self.call("notesInfo", notes=list(ids))
+        return {i: info for i, info in zip(ids, infos) if info and info.get("noteId")}
+
+    def store_media(self, media_files):
+        mdir = media_dir()
+        for path in media_files:
+            name = os.path.basename(path)
+            target = os.path.join(mdir, name) if mdir else None
+            if target and os.path.exists(target) and not same_file_content(path, target):
+                raise ToolError(f"a different file named {name!r} is already in Anki's media folder; "
+                                "rename the image")
+            self.call("storeMediaFile", filename=name, path=os.path.abspath(path))
 
 
 def same_file_content(a, b):
@@ -359,22 +523,99 @@ def same_file_content(a, b):
         return fa.read() == fb.read()
 
 
-def pick_backend():
-    choice = env("CANDI_BACKEND", "auto")
-    ac, cli = AnkiConnect(), TankiCLI()
-    if choice == "ankiconnect":
-        if not ac.reachable():
-            raise ToolError(f"AnkiConnect is not answering at {ac.url}")
-        return ac
-    if choice == "tanki":
-        if not cli.available():
-            raise ToolError(f"tanki binary {cli.binary!r} not found")
-        return cli
-    if ac.reachable():
-        return ac
-    if cli.available():
-        return cli
-    raise ToolError("no way to reach Anki: start tanki (or Anki desktop with AnkiConnect), or install tanki")
+def note_fields(card, front, back, source):
+    fields = {front: card["front"], back: card["back"]}
+    if source:
+        fields[source] = card.get("source", "")
+    elif card.get("source"):
+        fields[back] += f'<br><br><small>Source: {card["source"]}</small>'
+    return fields
+
+
+def snapshot(info, deck):
+    return {"fields": {k: v["value"] for k, v in info["fields"].items()}, "tags": info["tags"],
+            "deck": deck, "model": info.get("modelName")}
+
+
+def sync_cards(anki, db, cards, deck, scope, extra, prune):
+    """Add new cards, update changed ones, and (with prune) delete ones removed from the scope."""
+    model, front, back, source = anki.ensure_model()
+    anki.call("createDeck", deck=deck)
+    batch = Batch(db, deck, scope)
+    profile = profile_key()
+    keys = [scope + "\x1f" + card_ident(c) for c in cards]
+    known = {r["key"]: r for r in db.execute(
+        "SELECT * FROM notes WHERE profile = ? AND scope = ?", (profile, scope))}
+    infos = anki.notes_info([known[k]["note_id"] for k in keys if k in known])
+    result = {"added": 0, "updated": 0, "unchanged": 0, "skipped": [], "removed": 0, "stale": []}
+
+    fresh = []
+    for card, key in zip(cards, keys):
+        row = known.get(key)
+        info = infos.get(row["note_id"]) if row else None
+        if not info:
+            fresh.append((card, key))
+            continue
+        want = note_fields(card, front, back, source)
+        have = {k: v["value"] for k, v in info["fields"].items()}
+        tags = card_tags(card, extra)
+        fields_differ = any(have.get(k) != v for k, v in want.items() if k in have)
+        tags_differ = sorted(tags) != sorted(info["tags"])
+        moved = row["deck"] != deck
+        if not (fields_differ or tags_differ or moved):
+            result["unchanged"] += 1
+            continue
+        batch.log(info["noteId"], key, "updated", snapshot(info, row["deck"]))
+        if fields_differ or tags_differ:
+            anki.call("updateNote", note={"id": info["noteId"],
+                                          "fields": {k: v for k, v in want.items() if k in have},
+                                          "tags": tags})
+        if moved and info.get("cards"):
+            anki.call("changeDeck", cards=info["cards"], deck=deck)
+        remember(db, key, scope, info["noteId"], deck, card["front"])
+        result["updated"] += 1
+
+    if fresh:
+        notes = [{"deckName": deck, "modelName": model,
+                  "fields": note_fields(c, front, back, source), "tags": card_tags(c, extra),
+                  "options": {"allowDuplicate": False}} for c, _ in fresh]
+        checks = anki.call("canAddNotesWithErrorDetail", notes=notes)
+        addable = []
+        for (card, key), note, ok in zip(fresh, notes, checks):
+            if ok.get("canAdd"):
+                addable.append((card, key, note))
+            else:
+                reason = ok.get("error") or "cannot add"
+                if "duplicate" in reason.lower():
+                    reason = "duplicate: a note with this front already exists (not made by candi here)"
+                result["skipped"].append({"front": visible_text(card["front"])[:60], "reason": reason})
+        ids = anki.call("addNotes", notes=[n for _, _, n in addable]) if addable else []
+        for (card, key, _), note_id in zip(addable, ids):
+            if not note_id:
+                result["skipped"].append({"front": visible_text(card["front"])[:60], "reason": "rejected"})
+                continue
+            batch.log(note_id, key, "added")
+            remember(db, key, scope, note_id, deck, card["front"])
+            result["added"] += 1
+
+    if scope.startswith("file:"):
+        gone = [r for k, r in known.items() if k not in set(keys)]
+        if gone and prune:
+            gone_infos = anki.notes_info([r["note_id"] for r in gone])
+            doomed = []
+            for r in gone:
+                info = gone_infos.get(r["note_id"])
+                if info:
+                    batch.log(r["note_id"], r["key"], "deleted", snapshot(info, r["deck"]))
+                    doomed.append(r["note_id"])
+                forget(db, r["key"])
+            if doomed:
+                anki.call("deleteNotes", notes=doomed)
+            result["removed"] = len(doomed)
+        else:
+            result["stale"] = [r["front"][:60] for r in gone]
+    result["batch"] = batch.id
+    return result
 
 
 # --------------------------------------------------------------------------- terminal
@@ -481,6 +722,7 @@ def tool_save_cards(args):
             deck = derive_deck(args["file"], args["vault_root"], args.get("deck_prefix"))
         else:
             raise ToolError("give 'deck', or 'file' with 'vault_root' to derive it from the folder")
+    scope = scope_of(args, deck)
 
     record = None
     if args.get("cards"):
@@ -488,28 +730,147 @@ def tool_save_cards(args):
             env("CANDI_RECORDS_DIR", os.path.expanduser("~/.local/share/candi/records")),
             f"{slug(deck)}.txt"))
 
-    if args.get("dry_run"):
-        return {"saved": False, "dry_run": True, "deck": deck, "cards": len(cards),
-                "warnings": warnings, "record_file": record}
+    db = ledger()
+    try:
+        if args.get("dry_run"):
+            known = {r["key"] for r in db.execute(
+                "SELECT key FROM notes WHERE profile = ? AND scope = ?", (profile_key(), scope))}
+            seen = sum(1 for c in cards if scope + "\x1f" + card_ident(c) in known)
+            return {"saved": False, "dry_run": True, "deck": deck, "cards": len(cards),
+                    "new": len(cards) - seen, "already_saved": seen, "warnings": warnings,
+                    "record_file": record}
+        with Anki() as anki:
+            try:
+                anki.store_media(media_files)
+                result = sync_cards(anki, db, cards, deck, scope, extra, bool(args.get("prune")))
+            finally:
+                db.commit()  # keep the ledger true to whatever reached Anki, even on failure
+        result["via"] = anki.via
+    finally:
+        db.close()
 
-    backend = pick_backend()
-    result = backend.save(deck, cards, extra, media_files)
-    if record:
+    if record and (result["added"] or result["updated"]):
         os.makedirs(os.path.dirname(record) or ".", exist_ok=True)
         with open(record, "a", encoding="utf-8") as fh:
-            fh.write(f"# {datetime.now().isoformat(timespec='seconds')} deck: {deck}\n")
+            fh.write(f"# {now()} deck: {deck}\n")
             fh.write("\n".join(card_line(c, extra) for c in cards) + "\n")
+    else:
+        record = None
+    if result["stale"]:
+        result["hint"] = ("'stale' cards were saved from this file before but are no longer in it; "
+                          "save again with prune=true to delete them from Anki")
+    if result["batch"]:
+        result["undo"] = f"undo_import(batch={result['batch']}) reverses this save"
     result.update({"saved": True, "deck": deck, "cards": len(cards), "warnings": warnings,
                    "record_file": record})
     return result
 
 
+def live_batch(db, batch_id=None):
+    profile = profile_key()
+    if batch_id is None:
+        row = db.execute("SELECT * FROM batches WHERE profile = ? AND undone_at IS NULL "
+                         "ORDER BY id DESC LIMIT 1", (profile,)).fetchone()
+        if not row:
+            raise ToolError("there is no import to undo")
+        return row
+    row = db.execute("SELECT * FROM batches WHERE id = ? AND profile = ?", (batch_id, profile)).fetchone()
+    if not row:
+        raise ToolError(f"no batch {batch_id} for this Anki profile; see list_imports")
+    if row["undone_at"]:
+        raise ToolError(f"batch {batch_id} was already undone at {row['undone_at']}")
+    return row
+
+
+def tool_undo_import(args):
+    db = ledger()
+    try:
+        batch = live_batch(db, args.get("batch"))
+        rows = db.execute("SELECT * FROM batch_notes WHERE batch_id = ?", (batch["id"],)).fetchall()
+        later = db.execute(
+            "SELECT DISTINCT b.id FROM batches b JOIN batch_notes n ON n.batch_id = b.id "
+            "WHERE b.profile = ? AND b.id > ? AND b.undone_at IS NULL AND n.key IN "
+            "(SELECT key FROM batch_notes WHERE batch_id = ?)",
+            (batch["profile"], batch["id"], batch["id"])).fetchall()
+        if later:
+            raise ToolError(f"later imports {[r['id'] for r in later]} changed the same cards; "
+                            "undo those first")
+        out = {"batch": batch["id"], "deck": batch["deck"], "deleted": 0, "restored": 0,
+               "readded": 0, "already_gone": 0}
+        with Anki() as anki:
+            try:
+                model, front, back, _ = anki.ensure_model()
+                infos = anki.notes_info([r["note_id"] for r in rows if r["action"] != "deleted"])
+                added = [r for r in rows if r["action"] == "added"]
+                present = [r["note_id"] for r in added if r["note_id"] in infos]
+                if present:
+                    anki.call("deleteNotes", notes=present)
+                for r in added:
+                    forget(db, r["key"])
+                out["deleted"] = len(present)
+                out["already_gone"] = len(added) - len(present)
+                for r in rows:
+                    before = json.loads(r["before"]) if r["before"] else None
+                    if r["action"] == "updated":
+                        info = infos.get(r["note_id"])
+                        if not info:
+                            out["already_gone"] += 1
+                            forget(db, r["key"])
+                            continue
+                        fields = {k: v for k, v in before["fields"].items() if k in info["fields"]}
+                        anki.call("updateNote", note={"id": r["note_id"], "fields": fields,
+                                                      "tags": before["tags"]})
+                        if before["deck"] != batch["deck"] and info.get("cards"):
+                            anki.call("changeDeck", cards=info["cards"], deck=before["deck"])
+                        remember(db, r["key"], batch["scope"], r["note_id"], before["deck"],
+                                 before["fields"].get(front, ""))
+                        out["restored"] += 1
+                    elif r["action"] == "deleted":
+                        anki.call("createDeck", deck=before["deck"])
+                        ids = anki.call("addNotes", notes=[{
+                            "deckName": before["deck"], "modelName": before.get("model") or model,
+                            "fields": before["fields"], "tags": before["tags"],
+                            "options": {"allowDuplicate": True}}])
+                        if ids and ids[0]:
+                            remember(db, r["key"], batch["scope"], ids[0], before["deck"],
+                                     before["fields"].get(front, ""))
+                            out["readded"] += 1
+                db.execute("UPDATE batches SET undone_at = ? WHERE id = ?", (now(), batch["id"]))
+            finally:
+                db.commit()
+        if out["readded"]:
+            out["note"] = "re-added cards start as new: their review history was deleted with them"
+        out["via"] = anki.via
+        return out
+    finally:
+        db.close()
+
+
+def tool_list_imports(args):
+    limit = max(1, min(int(args.get("limit") or 10), 100))
+    db = ledger()
+    try:
+        rows = db.execute(
+            "SELECT b.*, SUM(n.action = 'added') AS added, SUM(n.action = 'updated') AS updated, "
+            "SUM(n.action = 'deleted') AS deleted FROM batches b "
+            "LEFT JOIN batch_notes n ON n.batch_id = b.id WHERE b.profile = ? "
+            "GROUP BY b.id ORDER BY b.id DESC LIMIT ?", (profile_key(), limit)).fetchall()
+        total = db.execute("SELECT COUNT(*) FROM notes WHERE profile = ?", (profile_key(),)).fetchone()[0]
+    finally:
+        db.close()
+    return {"cards_tracked": total, "imports": [
+        {"batch": r["id"], "at": r["created_at"], "deck": r["deck"],
+         "from": r["scope"].split(":", 1)[1] if r["scope"].startswith("file:") else "inline",
+         "added": r["added"] or 0, "updated": r["updated"] or 0, "deleted": r["deleted"] or 0,
+         "undone_at": r["undone_at"]} for r in rows]}
+
+
 def tool_open_tanki(args):
-    cli = TankiCLI()
-    if not cli.available():
-        raise ToolError(f"tanki binary {cli.binary!r} not found")
+    binary = env("CANDI_TANKI", "tanki")
+    if not shutil.which(binary):
+        raise ToolError(f"tanki binary {binary!r} not found")
     deck = args.get("deck")
-    command = [shutil.which(cli.binary) or cli.binary, *tanki_global_args()]
+    command = [shutil.which(binary), *tanki_global_args()]
     if deck:
         command += ["review", deck]
     where = launch_in_new_tab(command)
@@ -522,24 +883,21 @@ def tool_open_tanki(args):
 
 
 def tool_anki_status(args):
-    ac, cli = AnkiConnect(), TankiCLI()
-    status = {"ankiconnect": {"url": ac.url, "reachable": ac.reachable()},
-              "tanki": {"binary": cli.binary, "found": cli.available()},
+    anki = Anki()
+    model, front, back, source = notetype()
+    status = {"ankiconnect": {"url": anki.url, "reachable": anki.reachable()},
+              "tanki": {"binary": anki.tanki, "found": anki.tanki_found()},
               "anki_base": anki_base(), "profile": anki_profile(), "media_dir": media_dir(),
-              "notetype": dict(zip(("name", "front", "back"), notetype()))}
-    decks = None
-    if status["ankiconnect"]["reachable"]:
-        decks = ac.call("deckNames")
-        status["save_via"] = "ankiconnect"
-    elif cli.available():
-        proc = cli.run("--json", "decks")
-        if proc.returncode == 0:
-            decks = [d.get("name") for d in json.loads(proc.stdout)] if proc.stdout.strip() else []
-            status["save_via"] = "tanki import"
-        else:
-            status["save_via"] = None
-            status["problem"] = TankiCLI.LOCKED.get(proc.returncode, proc.stderr.strip()[:300])
-    status["decks"] = decks
+              "notetype": {"name": model, "front": front, "back": back, "source": source},
+              "ledger": db_path()}
+    try:
+        with anki:
+            status["save_via"] = anki.via
+            status["decks"] = sorted(anki.call("deckNames"))
+            status["notetype"]["exists"] = model in anki.call("modelNames")
+    except ToolError as exc:
+        status["save_via"] = None
+        status["problem"] = str(exc)
     return status
 
 
@@ -549,13 +907,19 @@ CARD_ITEM = {
         "front": {"type": "string"},
         "back": {"type": "string", "description": "One physical line; HTML allowed (<br>, <ol><li>, <code>)."},
         "tags": {"type": "string", "description": "Lowercase slugs separated by spaces."},
+        "source": {"type": "string", "description": "Plain-text citation shown under the answer, "
+                                                    "e.g. 'The Rust Book, ch. 4.1'. No links."},
+        "id": {"type": "string", "description": "Stable id for this card within the deck (e.g. 'kp-12'). "
+                                                "Saving a card with the same id updates it, even if "
+                                                "its front changed. Default: the front's text."},
     },
     "required": ["front", "back", "tags"],
     "additionalProperties": False,
 }
 SOURCE_PROPS = {
     "cards": {"type": "array", "items": CARD_ITEM},
-    "file": {"type": "string", "description": "A Front<TAB>Back<TAB>Tags .txt file instead of 'cards'."},
+    "file": {"type": "string", "description": "A Front<TAB>Back<TAB>Tags[<TAB>Source] .txt file "
+                                             "instead of 'cards'."},
     "extra_tags": {"type": "string", "description": "Tags added to every card."},
     "media_files": {"type": "array", "items": {"type": "string"},
                     "description": "Absolute paths of images the cards reference by bare filename."},
@@ -567,24 +931,40 @@ TOOLS = [
      "'file'. Returns errors (must fix) and warnings (should fix).",
      {"type": "object", "properties": SOURCE_PROPS, "additionalProperties": False}),
     ("save_cards", tool_save_cards,
-     "Validate flashcards and import them into Anki (via AnkiConnect if running, else tanki import). "
-     "Refuses to import anything if any card has an error. Duplicates of existing notes are skipped. "
-     "Cards given inline are also appended to a .txt record.",
+     "Validate flashcards and save them into Anki: new cards are added, cards saved before (same id, "
+     "or same front, from the same file or into the same deck) are updated in place, keeping their "
+     "review history. Imports nothing if any card has an error. Fronts that already exist in notes "
+     "candi did not make are skipped. Each save is a batch that undo_import reverses. Inline cards "
+     "are also appended to a .txt record.",
      {"type": "object", "properties": {
          **SOURCE_PROPS,
          "deck": {"type": "string", "description": "Target deck, e.g. 'Tutor::Rust ownership'. Created if missing."},
          "vault_root": {"type": "string", "description": "With 'file' and no 'deck': derive the deck "
                                                          "from the file's folder relative to this root."},
          "deck_prefix": {"type": "string", "description": "Parent deck prepended to a derived deck."},
+         "prune": {"type": "boolean", "description": "With 'file': delete cards saved from this file "
+                                                     "before that are no longer in it (reported as "
+                                                     "'stale' otherwise)."},
          "record_file": {"type": "string", "description": "Where to append inline cards as .txt."},
-         "dry_run": {"type": "boolean"},
+         "dry_run": {"type": "boolean", "description": "Validate and count new vs already-saved cards; "
+                                                       "touch nothing."},
      }, "additionalProperties": False}),
+    ("undo_import", tool_undo_import,
+     "Reverse a save_cards batch: delete the cards it added, restore the cards it updated, and re-add "
+     "the cards it pruned. Default: the most recent batch. Use when the user wants the last cards gone.",
+     {"type": "object", "properties": {"batch": {"type": "integer", "description": "Batch id from "
+                                                 "save_cards or list_imports."}},
+      "additionalProperties": False}),
+    ("list_imports", tool_list_imports,
+     "Recent save_cards batches (newest first) with what each added, updated or deleted.",
+     {"type": "object", "properties": {"limit": {"type": "integer"}}, "additionalProperties": False}),
     ("open_tanki", tool_open_tanki,
      "Open tanki in a new terminal tab (herdr, tmux, zellij, kitty, wezterm, or a new window), "
      "reviewing 'deck' if given. Only when the user asks to open tanki.",
      {"type": "object", "properties": {"deck": {"type": "string"}}, "additionalProperties": False}),
     ("anki_status", tool_anki_status,
-     "How cards would be saved right now (AnkiConnect or tanki import), the profile, media folder and decks.",
+     "How cards would be saved right now (a running AnkiConnect API, or a private tanki serve), "
+     "the profile, note type, media folder and decks.",
      {"type": "object", "properties": {}, "additionalProperties": False}),
 ]
 TOOL_INDEX = {name: fn for name, fn, _, _ in TOOLS}

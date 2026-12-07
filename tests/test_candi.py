@@ -36,9 +36,11 @@ class EnvCase(unittest.TestCase):
             "CANDI_PROFILE": "Test",
             "CANDI_TANKI_CONFIG": os.path.join(self.tmp, "tanki.toml"),
             "CANDI_RECORDS_DIR": os.path.join(self.tmp, "records"),
+            "CANDI_DB": os.path.join(self.tmp, "candi.db"),
             "CANDI_ANKICONNECT_URL": f"http://127.0.0.1:{free_port()}",
         })
-        os.environ.pop("CANDI_BACKEND", None)
+        for name in ("CANDI_BACKEND", "CANDI_NOTETYPE", "CANDI_TERMINAL_CMD"):
+            os.environ.pop(name, None)
 
     def tearDown(self):
         os.environ.clear()
@@ -97,13 +99,27 @@ class ValidationTest(EnvCase):
         errs, _ = self.errors(card(back='<img src="d.png">'), media_files=["/somewhere/d.png"])
         self.assertEqual(errs, [])
 
+    def test_source_and_id(self):
+        errs, _ = self.errors(card(front="a") | {"source": "Rust Book, ch. 4"},
+                              card(front="b") | {"source": "[[Rust]]"},
+                              card(front="c") | {"source": '<a href="x">doc</a>'},
+                              card(front="d") | {"id": "kp-1"}, card(front="e") | {"id": "kp-1"})
+        self.assertEqual(sum("plain-text citation" in e for e in errs), 2)
+        self.assertEqual(sum("duplicate id" in e for e in errs), 1)
+
+    def test_identity(self):
+        self.assertEqual(cs.card_ident({"front": "What is <b>a</b>   move?", "id": ""}),
+                         cs.card_ident({"front": "what is a move?", "id": ""}))
+        self.assertEqual(cs.card_ident({"front": "x", "id": "kp-1"}), "id:kp-1")
+
     def test_file_parsing(self):
         path = os.path.join(self.tmp, "cards.txt")
         with open(path, "w") as fh:
-            fh.write("#separator:tab\nFront\tBack\ttag\n\nonly\ttwo\nok2\tb\tt\n")
+            fh.write("#separator:tab\nFront\tBack\ttag\n\nonly\ttwo\nok2\tb\tt\tBook p. 3\n")
         cards, errs = cs.parse_file(path)
         self.assertEqual(len(cards), 2)
-        self.assertIn("exactly 2 tabs", errs[0]["error"])
+        self.assertEqual(cards[1]["source"], "Book p. 3")
+        self.assertIn("needs 2 tabs", errs[0]["error"])
         self.assertEqual(errs[0]["card"], "line 4")
 
     def test_derive_deck(self):
@@ -122,6 +138,7 @@ class ValidationTest(EnvCase):
     def test_dry_run(self):
         out = cs.tool_save_cards({"deck": "Tutor::Rust", "cards": [card()], "dry_run": True})
         self.assertTrue(out["dry_run"])
+        self.assertEqual((out["new"], out["already_saved"]), (1, 0))
         self.assertTrue(out["record_file"].endswith("tutor-rust.txt"))
 
 
@@ -140,6 +157,8 @@ class LauncherTest(EnvCase):
 
 @unittest.skipUnless(TANKI, "tanki not installed")
 class TankiIntegrationTest(EnvCase):
+    """Real saves into a throwaway tanki profile, through a private `tanki serve`."""
+
     def setUp(self):
         super().setUp()
         self.tanki = [TANKI, "--base", os.environ["CANDI_ANKI_BASE"], "--config",
@@ -150,58 +169,141 @@ class TankiIntegrationTest(EnvCase):
         with open(self.image, "wb") as fh:
             fh.write(b"\x89PNG\r\n\x1a\nfake")
 
-    def notes_in(self, deck):
-        out = subprocess.run(self.tanki + ["--profile", "Test", "--json", "search", f'"deck:{deck}"'],
-                             check=True, capture_output=True, text=True).stdout
-        return json.loads(out)
+    def notes(self, query):
+        """{front: note} for notes matching an Anki search."""
+        with cs.Anki() as anki:
+            ids = anki.call("findNotes", query=query)
+            infos = anki.call("notesInfo", notes=ids)
+        return {n["fields"]["Front"]["value"]: n for n in infos}
 
-    def test_import_via_tanki_cli(self):
-        cards = [card(), card(front="Why borrow?", back='<ol><li>no move</li></ol><img src="diagram.png">',
-                              tags="rust borrowing")]
-        out = cs.tool_save_cards({"deck": "Tutor::Rust", "cards": cards, "extra_tags": "tutor",
-                                  "media_files": [self.image]})
-        self.assertTrue(out["saved"], out)
-        self.assertEqual((out["backend"], out["added"]), ("tanki", 2))
-        self.assertEqual(len(self.notes_in("Tutor::Rust")), 2)
+    def save(self, **args):
+        out = cs.tool_save_cards(args)
+        self.assertTrue(out.get("saved"), out)
+        return out
+
+    def test_save_creates_candi_notetype_media_and_record(self):
+        cards = [card() | {"source": "The Rust Book, ch. 4.1"},
+                 card(front="Why borrow?", back='<ol><li>no move</li></ol><img src="diagram.png">',
+                      tags="rust borrowing")]
+        out = self.save(deck="Tutor::Rust", cards=cards, extra_tags="tutor", media_files=[self.image])
+        self.assertEqual((out["via"], out["added"], out["updated"]), ("tanki serve", 2, 0))
+        notes = self.notes('"deck:Tutor::Rust"')
+        move = notes["What is a move?"]
+        self.assertEqual(move["modelName"], "Candi")
+        self.assertEqual(move["fields"]["Source"]["value"], "The Rust Book, ch. 4.1")
+        self.assertEqual(sorted(move["tags"]), ["core", "rust", "tutor"])
         media = os.path.join(os.environ["CANDI_ANKI_BASE"], "Test", "collection.media", "diagram.png")
         self.assertTrue(os.path.isfile(media))
         with open(out["record_file"]) as fh:
             self.assertEqual(sum(1 for line in fh if not line.startswith("#")), 2)
-        again = cs.tool_save_cards({"deck": "Tutor::Rust", "cards": cards[:1]})
-        self.assertEqual(again["added"], 0)
-        self.assertIn("duplicate", again["skipped"][0]["reason"])
-        self.assertEqual(again["skipped"][0]["front"], "What is a move?")
+        # The private tanki serve is gone: the collection is free for the CLI again.
+        subprocess.run(self.tanki + ["--profile", "Test", "decks"], check=True, capture_output=True)
 
-    def test_import_file_with_derived_deck(self):
+    def test_resave_updates_in_place_and_undo_restores(self):
+        first = self.save(deck="D", cards=[card(), card(front="Q2", back="A2")])
+        ids = {f: n["noteId"] for f, n in self.notes('"deck:D"').items()}
+
+        same = self.save(deck="D", cards=[card(), card(front="Q2", back="A2")])
+        self.assertEqual((same["added"], same["updated"], same["unchanged"], same["batch"]), (0, 0, 2, None))
+        self.assertIsNone(same["record_file"])
+
+        edited = self.save(deck="D", cards=[card(back="Ownership <b>moves</b>."), card(front="Q2", back="A2")])
+        self.assertEqual((edited["added"], edited["updated"], edited["unchanged"]), (0, 1, 1))
+        notes = self.notes('"deck:D"')
+        self.assertEqual(notes["What is a move?"]["noteId"], ids["What is a move?"])  # same note, history kept
+        self.assertEqual(notes["What is a move?"]["fields"]["Back"]["value"], "Ownership <b>moves</b>.")
+
+        undone = cs.tool_undo_import({})
+        self.assertEqual((undone["batch"], undone["restored"]), (edited["batch"], 1))
+        self.assertEqual(self.notes('"deck:D"')["What is a move?"]["fields"]["Back"]["value"], card()["back"])
+
+        undone = cs.tool_undo_import({})
+        self.assertEqual((undone["batch"], undone["deleted"]), (first["batch"], 2))
+        self.assertEqual(self.notes('"deck:D"'), {})
+        with self.assertRaises(cs.ToolError):
+            cs.tool_undo_import({})
+        again = self.save(deck="D", cards=[card()])  # the ledger forgot the deleted notes
+        self.assertEqual(again["added"], 1)
+
+    def test_id_survives_front_edit(self):
+        self.save(deck="D", cards=[card() | {"id": "kp-1"}])
+        out = self.save(deck="D", cards=[card(front="What does a move do?") | {"id": "kp-1"}])
+        self.assertEqual((out["added"], out["updated"]), (0, 1))
+        self.assertEqual(list(self.notes('"deck:D"')), ["What does a move do?"])
+
+    def test_file_cards_follow_a_deck_change(self):
+        path = os.path.join(self.tmp, "cards.txt")
+        with open(path, "w") as fh:
+            fh.write("Q1\tA1\tt\n")
+        self.save(file=path, deck="Old")
+        out = self.save(file=path, deck="New")
+        self.assertEqual((out["added"], out["updated"]), (0, 1))
+        self.assertEqual((list(self.notes('"deck:New"')), self.notes('"deck:Old"')), (["Q1"], {}))
+        self.assertEqual(cs.tool_undo_import({})["restored"], 1)
+        self.assertEqual(list(self.notes('"deck:Old"')), ["Q1"])
+
+    def test_undo_refuses_out_of_order(self):
+        first = self.save(deck="D", cards=[card()])
+        self.save(deck="D", cards=[card(back="changed")])
+        with self.assertRaises(cs.ToolError) as ctx:
+            cs.tool_undo_import({"batch": first["batch"]})
+        self.assertIn("undo those first", str(ctx.exception))
+        listed = cs.tool_list_imports({})
+        self.assertEqual([(i["added"], i["updated"]) for i in listed["imports"]], [(0, 1), (1, 0)])
+
+    def test_foreign_duplicate_is_skipped(self):
+        self.save(deck="A", cards=[card()])
+        out = self.save(deck="B", cards=[card(), card(front="Other")])
+        self.assertEqual(out["added"], 1)
+        self.assertIn("duplicate", out["skipped"][0]["reason"])
+        self.assertEqual(out["skipped"][0]["front"], "What is a move?")
+
+    def test_file_with_derived_deck_stale_prune_and_undo(self):
         root = os.path.join(self.tmp, "vault")
         os.makedirs(os.path.join(root, "Course", "Week 1"))
         path = os.path.join(root, "Course", "Week 1", "cards.txt")
         with open(path, "w") as fh:
-            fh.write("Q1\tA1\tweek-1\nQ2\tA2<br>more\tweek-1 core\n")
-        out = cs.tool_save_cards({"file": path, "vault_root": root})
+            fh.write("Q1\tA1\tweek-1\nQ2\tA2<br>more\tweek-1 core\tLecture 3, slide 12\n")
+        out = self.save(file=path, vault_root=root)
         self.assertEqual((out["deck"], out["added"], out["record_file"]), ("Course::Week 1", 2, None))
+        with open(path, "w") as fh:
+            fh.write("Q2\tA2<br>more\tweek-1 core\tLecture 3, slide 12\n")
+        out = self.save(file=path, vault_root=root)
+        self.assertEqual((out["unchanged"], out["stale"], out["removed"]), (1, ["Q1"], 0))
+        self.assertIn("prune", out["hint"])
+        out = self.save(file=path, vault_root=root, prune=True)
+        self.assertEqual(out["removed"], 1)
+        self.assertEqual(list(self.notes('"deck:Course::Week 1"')), ["Q2"])
+        undone = cs.tool_undo_import({})
+        self.assertEqual(undone["readded"], 1)
+        self.assertEqual(sorted(self.notes('"deck:Course::Week 1"')), ["Q1", "Q2"])
 
-    def test_import_via_ankiconnect_while_locked(self):
-        port = os.environ["CANDI_ANKICONNECT_URL"].rsplit(":", 1)[1]
+    def test_other_notetype_puts_source_in_back(self):
+        os.environ["CANDI_NOTETYPE"] = "Basic"
+        self.save(deck="D", cards=[card() | {"source": "Book p. 3"}])
+        note = self.notes('"deck:D"')["What is a move?"]
+        self.assertEqual(note["modelName"], "Basic")
+        self.assertIn("Source: Book p. 3", note["fields"]["Back"]["value"])
+
+    def test_existing_api_is_used_and_locked_collection_explains_itself(self):
+        port = free_port()
+        os.environ["CANDI_ANKICONNECT_URL"] = f"http://127.0.0.1:{port}"
         server = subprocess.Popen(self.tanki + ["--profile", "Test", "serve", "--bind", f"127.0.0.1:{port}"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):
-                if cs.AnkiConnect().reachable():
+                if cs.Anki().reachable():
                     break
                 time.sleep(0.05)
             self.assertEqual(cs.tool_anki_status({})["save_via"], "ankiconnect")
-            out = cs.tool_save_cards({"deck": "Tutor::Live", "cards": [card(), card(front="Q2")],
-                                      "media_files": [self.image]})
-            self.assertEqual((out["backend"], out["added"]), ("ankiconnect", 2))
-            dup = cs.tool_save_cards({"deck": "Tutor::Live", "cards": [card()]})
-            self.assertEqual(dup["added"], 0)
-            self.assertIn("duplicate", dup["skipped"][0]["reason"])
-            # The collection is locked, so the CLI path must explain itself.
+            out = self.save(deck="Live", cards=[card(), card(front="Q2")], media_files=[self.image])
+            self.assertEqual((out["via"], out["added"]), ("ankiconnect", 2))
+            # Forcing a private tanki serve fails: the running one holds the collection.
             os.environ["CANDI_BACKEND"] = "tanki"
             with self.assertRaises(cs.ToolError) as ctx:
-                cs.tool_save_cards({"deck": "Tutor::Live", "cards": [card(front="Q3")]})
+                cs.tool_save_cards({"deck": "Live", "cards": [card(front="Q3")]})
             self.assertIn("in_tui", str(ctx.exception))
+            self.assertIn("in_tui", cs.tool_anki_status({})["problem"])
         finally:
             server.terminate()
             try:
@@ -223,7 +325,8 @@ class McpTest(EnvCase):
         replies = [json.loads(line) for line in out.splitlines()]
         self.assertEqual(len(replies), 3)
         names = {t["name"] for t in replies[1]["result"]["tools"]}
-        self.assertEqual(names, {"validate_cards", "save_cards", "open_tanki", "anki_status"})
+        self.assertEqual(names, {"validate_cards", "save_cards", "undo_import", "list_imports",
+                                 "open_tanki", "anki_status"})
         result = json.loads(replies[2]["result"]["content"][0]["text"])
         self.assertFalse(result["valid"])
 

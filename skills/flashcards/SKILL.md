@@ -22,9 +22,10 @@ a lesson that was actually taught, verified material), never from memory alone.
 
 ## Format: non-negotiable
 
-Each card is `Front<TAB>Back<TAB>Tags`:
+Each card is `Front<TAB>Back<TAB>Tags`, with an optional fourth `Source` column:
 
-- One card per physical line; exactly **two** tab separators; three non-empty fields.
+- One card per physical line; two tab separators (three with a source); front, back and
+  tags are never empty.
 - Tabs are separators only, never inside a field. No raw line breaks inside a field:
   use `<br>` for visual line breaks.
 - **No links** of any kind: no Obsidian `[[wikilinks]]`, no Markdown `[text](url)`.
@@ -42,6 +43,9 @@ Each card is `Front<TAB>Back<TAB>Tags`:
     with `<br>` between code lines.
 - **Images**: reference by bare filename only, `<img src="diagram.png">`, and pass the
   image's absolute path in `media_files`; candi stores it in Anki's media folder.
+- **Source** (recommended): a short plain-text citation of where the card's content
+  comes from, e.g. `The Rust Book, ch. 4.1` or `Lecture 8, slides 12-14`. It is shown
+  small under the answer (candi's `Candi` note type has a Source field). Never a link.
 
 ## What makes a good card
 
@@ -101,13 +105,26 @@ X". Intuition cards are rare and must add real value.
 3. **Save** with `save_cards`. It validates first and imports nothing if any card has
    an error; fix what it reports and call it again. Warnings (Markdown, stray `<T>`,
    unbalanced tags, very long backs) should be fixed too.
-   - Inline cards: `save_cards(deck=..., cards=[{front, back, tags}], extra_tags=...)`.
+   - Inline cards: `save_cards(deck=..., cards=[{front, back, tags, source, id}],
+     extra_tags=...)`. `id` is optional: a stable name for the card within the deck
+     (e.g. `kp-12`), so a later save updates it even if its front was reworded.
      A `.txt` copy is appended to a record file it reports.
    - A cards file: `save_cards(file=..., deck=...)`, or `vault_root=...` to derive the
      deck from the folder (`Course/Week 08/cards.txt` becomes `Course::Week 08`), with
      an optional `deck_prefix`.
-   - Duplicates of existing notes are skipped and reported, never overwritten.
-4. **Report** the deck, how many were added, and anything skipped and why.
+4. **Report** the deck and what was added, updated, skipped (and why) or left stale.
+
+**Saving again is safe.** candi remembers which Anki note each card became. Saving the
+same cards again (same `id`, else same front, from the same file or into the same deck)
+**updates** those notes in place, keeping their review history; unchanged cards are
+left alone. So to improve a card, edit it and save again; do not add a second version.
+- A front that already exists in a note candi did not make is skipped, never overwritten.
+- For a file, cards that were saved from it before but are gone from it are reported as
+  `stale`. Delete them with `prune=true` only when the user removed them on purpose.
+- **Undo**: every save is a batch. If the user wants the cards just saved gone (or a
+  bad edit reverted), call `undo_import` (newest batch by default; `list_imports`
+  shows the batches). It deletes what the batch added, restores what it updated and
+  re-adds what it pruned.
 5. **Only if the user asks** to open tanki, call `open_tanki` (with the deck to review
    it). If `save_cards` reports that the collection is open, tell the user: close tanki
    or Anki, or enable `[connect] in_tui = true` in tanki's config so saving works while
@@ -122,4 +139,5 @@ X". Intuition cards are rare and must add real value.
 - Mechanism cards explain the steps and are self-contained; examples where they help.
 - `core` and `practice` are used only as defined above.
 - No duplicates or near-duplicates; low-value cards removed.
-- Format: three fields, no tabs or links, HTML not Markdown, `\( \)` math, slug tags.
+- Format: three fields (plus an optional plain-text source), no tabs or links, HTML not
+  Markdown, `\( \)` math, slug tags.

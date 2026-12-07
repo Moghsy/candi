@@ -141,6 +141,10 @@ Follow the **flashcards** skill for every card rule (format, readability, select
   folder (`Course/Week 08/cards.txt` becomes `Course::Week 08`), or pass `deck`.
 - Images in cards: pass the extracted image files in `media_files` and reference them by
   filename.
+- Give each card the fourth `Source` column (e.g. `Lecture 8, slides 12-14`).
+- When the note is revised, revise the cards file and save it again: changed cards are
+  updated in Anki in place (review history kept). If cards were removed from the file,
+  `save_cards` lists them as `stale`; pass `prune=true` to delete them from Anki.
 
 ## Output
 

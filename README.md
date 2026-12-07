@@ -14,22 +14,40 @@ end of a tutoring session, the tutor turns what you learned into cards.
 |---|---|
 | **`flashcards` skill** | The card-writing rules: one line per card (`Front<TAB>Back<TAB>Tags`), HTML not Markdown, `\( \)` math, slug tags, explanatory and self-contained answers, `core` and `practice` tags, and a checklist before saving. |
 | **`study-notes` skill** | Turns lecture PDFs, slides and readings into detailed tutorial-style Obsidian notes with carefully cropped images and optional HTML visualisations, then makes cards from the finished note. |
-| **`candi` MCP server** | `save_cards` validates and imports in one step. Also `validate_cards`, `open_tanki` and `anki_status`. Python 3 standard library only. |
+| **`candi` MCP server** | `save_cards` validates and saves in one step, updating cards it saved before. `undo_import` reverses a save. Also `validate_cards`, `list_imports`, `open_tanki` and `anki_status`. Python 3 standard library only. |
 
 ### How saving works
 
 `save_cards` refuses to import anything if a card breaks the format rules (tabs or line
 breaks inside a field, links, `$` math, non-slug tags, missing images, duplicate fronts),
 and warns about cards that would read badly in Anki (Markdown, a stray `<T>`, unbalanced
-HTML, very long answers). Then it imports:
+HTML, very long answers). Then it saves through the AnkiConnect API:
 
-1. through **AnkiConnect** if something answers at `http://127.0.0.1:8765`: Anki
-   desktop with the add-on, `tanki serve`, or tanki's TUI with `in_tui = true`;
-2. otherwise through **`tanki import`**, which needs the collection closed.
+1. the one already answering at `http://127.0.0.1:8765`, if any: Anki desktop with the
+   add-on, `tanki serve`, or tanki's TUI with `in_tui = true`;
+2. otherwise a private `tanki serve` that candi starts for the save and stops after,
+   which needs the collection closed.
 
-Decks are created if missing. Duplicates of existing notes are skipped and reported,
-never overwritten. Images are copied into the profile's `collection.media`. Cards passed
-inline are also appended to a `.txt` record in `~/.local/share/candi/records/`.
+Cards go into the **`Candi` note type**, created on first use: Front, Back and a
+**Source** field shown small under the answer, plus styling for code blocks, lists,
+tables and night mode. Decks are created if missing; images are stored in the profile's
+`collection.media`.
+
+**Saving again updates instead of duplicating.** candi keeps a ledger
+(`~/.local/share/candi/candi.db`) of which Anki note each card became. A card is the
+same card when it has the same `id` (optional, e.g. `kp-12`) or, without one, the same
+front, from the same cards file or into the same deck. Changed cards are updated in place
+and keep their review history; unchanged ones are left alone. Fronts that already exist
+in notes candi didn't make are skipped, never overwritten. For a cards file, cards that
+have since been removed from it are reported as stale and deleted only with
+`prune=true`.
+
+**Every save can be undone.** Each save is a batch: `undo_import` deletes the cards it
+added, restores the ones it updated and re-adds the ones it pruned (`list_imports` shows
+recent batches). Batches are undone newest first.
+
+Cards passed inline are also appended to a `.txt` record in
+`~/.local/share/candi/records/`.
 
 ### Opening tanki
 
@@ -96,8 +114,8 @@ Codex afterwards.
 
 ## Recommended tanki setting
 
-While tanki's TUI is open it holds the collection, so a plain `tanki import` can't
-write to it. To let your agent save cards while you are studying, have tanki serve
+While tanki's TUI is open it holds the collection, so candi's private `tanki serve`
+can't open it. To let your agent save cards while you are studying, have tanki serve
 AnkiConnect from the TUI. In `~/.config/tanki/config.toml`:
 
 ```toml
@@ -117,6 +135,7 @@ you what to do when they're not.
 | "make study notes from week 8's slides" | Tutorial note with images, then cards (say "notes only" to skip them) |
 | "save flashcards" (at the end of a tutor session) | Cards from what was taught, into `Tutor::<topic>` |
 | "open tanki" | tanki in a new tab, reviewing the deck you just saved to |
+| "undo that" / "remove the cards you just added" | `undo_import` reverses the last save |
 | "is anki ready?" | `anki_status`: how cards would be saved, profile and decks |
 
 ## Configuration
@@ -125,11 +144,13 @@ All optional, set in the MCP server's environment:
 
 | Variable | Default |
 |---|---|
-| `CANDI_BACKEND` | `auto` (AnkiConnect, else tanki); or `ankiconnect`, `tanki` |
+| `CANDI_BACKEND` | `auto` (a running AnkiConnect, else a private `tanki serve`); or `ankiconnect`, `tanki` |
 | `CANDI_ANKICONNECT_URL`, `CANDI_ANKICONNECT_KEY` | `http://127.0.0.1:8765`, none |
 | `CANDI_TANKI` | `tanki` |
 | `CANDI_ANKI_BASE`, `CANDI_PROFILE` | where Anki keeps profiles; tanki's last profile |
-| `CANDI_NOTETYPE`, `CANDI_FRONT_FIELD`, `CANDI_BACK_FIELD` | `Basic`, `Front`, `Back` |
+| `CANDI_NOTETYPE` | `Candi` (created automatically). Any other existing note type works too: |
+| `CANDI_FRONT_FIELD`, `CANDI_BACK_FIELD`, `CANDI_SOURCE_FIELD` | `Front`, `Back`, `Source` (without a source field, the source is appended to the back) |
+| `CANDI_DB` | `~/.local/share/candi/candi.db` (the ledger behind updates and undo) |
 | `CANDI_RECORDS_DIR` | `~/.local/share/candi/records` |
 | `CANDI_TERMINAL_CMD` | auto-detected |
 
